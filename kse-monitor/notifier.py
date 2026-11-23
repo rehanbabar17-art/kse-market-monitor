@@ -1,23 +1,73 @@
+import os
+import time
 import requests
 
 
+def _retry_delay(resp, attempt: int) -> float:
+    """Determine backoff seconds from Retry-After header or exponential default."""
+    retry_after = resp.headers.get("Retry-After") if resp is not None else None
+    if retry_after:
+        try:
+            delay = float(retry_after)
+            if delay > 0:
+                return min(delay, 60.0)
+        except ValueError:
+            pass
+    # Exponential backoff: 5s, 15s, 30s
+    return min(5.0 * (3 ** attempt), 30.0)
+
+
 def send_ntfy(server: str, topic: str, title: str, message: str,
-              priority: int = 3, tags: list = None) -> bool:
-    """Send a notification via ntfy.sh."""
-    url = f"{server}/{topic}"
+              priority: int = 3, tags: list = None, token: str = None,
+              max_attempts: int = 4) -> bool:
+    """Send a notification via ntfy.sh with retry/backoff and optional Bearer auth."""
+    url = f"{server.rstrip('/')}/{topic}"
     headers = {
         "Title": title.encode("ascii", "replace").decode(),
         "Priority": str(priority),
         "Tags": ",".join(tags) if tags else "",
     }
-    try:
-        resp = requests.post(url, data=message.encode("utf-8"),
-                             headers=headers, timeout=30)
-        resp.raise_for_status()
-        return True
-    except Exception as e:
-        print(f"ntfy send failed: {e}")
-        return False
+    auth_token = (token if token is not None else os.environ.get("NTFY_TOKEN", "")).strip()
+    if auth_token and "${" not in auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+
+    for attempt in range(max_attempts):
+        try:
+            resp = requests.post(
+                url,
+                data=message.encode("utf-8"),
+                headers=headers,
+                timeout=30,
+            )
+            if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                if attempt < max_attempts - 1:
+                    delay = _retry_delay(resp, attempt)
+                    print(
+                        f"ntfy returned HTTP {resp.status_code} "
+                        f"(attempt {attempt + 1}/{max_attempts}); retrying in {delay:.0f}s..."
+                    )
+                    time.sleep(delay)
+                    continue
+            resp.raise_for_status()
+            return True
+        except Exception as e:
+            if attempt < max_attempts - 1:
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                # Do not retry permanent 4xx errors other than 429
+                if status is not None and 400 <= status < 500 and status != 429:
+                    print(f"ntfy send failed: {e}")
+                    return False
+                delay = _retry_delay(getattr(e, "response", None), attempt)
+                print(
+                    f"ntfy send error ({e}) "
+                    f"(attempt {attempt + 1}/{max_attempts}); retrying in {delay:.0f}s..."
+                )
+                time.sleep(delay)
+                continue
+            print(f"ntfy send failed: {e}")
+            return False
+
+    return False
 
 
 def _fmt_price(val) -> str:

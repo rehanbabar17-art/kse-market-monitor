@@ -255,7 +255,7 @@ def main():
             sys.exit(0)
         title, body = format_interval_update(data, timestamp)
 
-    server = "https://ntfy.sh"
+    server = (os.environ.get("NTFY_SERVER") or "https://ntfy.sh").strip()
     topic = os.environ.get("NTFY_TOPIC", "")
 
     if not topic or "${" in topic:

@@ -120,5 +120,68 @@ class NotifierFormatTests(unittest.TestCase):
         self.assertIn("Low: N/A", body)
 
 
+class SendNtfyTests(unittest.TestCase):
+    def test_retries_on_429_respecting_retry_after_and_sends_bearer_token(self):
+        import os
+        import notifier
+
+        class FakeResp:
+            def __init__(self, status_code, headers=None):
+                self.status_code = status_code
+                self.headers = headers or {}
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    err = RuntimeError(f"HTTP {self.status_code}")
+                    err.response = self
+                    raise err
+
+        responses = [FakeResp(429, {"Retry-After": "12"}), FakeResp(200)]
+        captured_headers = []
+
+        def fake_post(url, data=None, headers=None, timeout=None):
+            captured_headers.append(dict(headers or {}))
+            return responses.pop(0)
+
+        with patch.object(notifier.requests, "post", side_effect=fake_post), \
+             patch.object(notifier.time, "sleep") as sleep_mock, \
+             patch.dict(os.environ, {"NTFY_TOKEN": "tk_test_secret"}, clear=False):
+            ok = notifier.send_ntfy("https://ntfy.sh", "my-topic", "Title", "Body")
+
+        self.assertTrue(ok)
+        self.assertEqual(len(captured_headers), 2)
+        self.assertEqual(captured_headers[0].get("Authorization"), "Bearer tk_test_secret")
+        sleep_mock.assert_called_once_with(12.0)
+
+    def test_does_not_retry_on_403_and_omits_auth_without_token(self):
+        import os
+        import notifier
+
+        class FakeResp:
+            status_code = 403
+            headers = {}
+
+            def raise_for_status(self):
+                err = RuntimeError("HTTP 403")
+                err.response = self
+                raise err
+
+        calls = []
+
+        def fake_post(url, data=None, headers=None, timeout=None):
+            calls.append(dict(headers or {}))
+            return FakeResp()
+
+        with patch.object(notifier.requests, "post", side_effect=fake_post), \
+             patch.object(notifier.time, "sleep") as sleep_mock, \
+             patch.dict(os.environ, {"NTFY_TOKEN": ""}, clear=False):
+            ok = notifier.send_ntfy("https://ntfy.sh", "my-topic", "Title", "Body")
+
+        self.assertFalse(ok)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("Authorization", calls[0])
+        sleep_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
