@@ -744,10 +744,162 @@ def _fetch_investify_fallback(symbol: str) -> dict | None:
 def _is_futures(symbol: str) -> bool:
     return bool(
         re.match(
-            r"^[A-Z]+-[A-Z]{3}$",
+            r"^[A-Z0-9]+-[A-Z]{3,4}$",
             symbol.upper(),
         )
     )
+
+
+def _fetch_dps_company_quote(symbol: str) -> dict | None:
+    """Fetch equity or futures (DFC/CSF) quote from DPS company page.
+
+    When DPS `/market-watch` blocks automated requests (403) and
+    `www.psx.com.pk` is unavailable (500/502) — and because Investify does not
+    list futures contracts like `MLCF-DEC` — `https://dps.psx.com.pk/company/<BASE>`
+    serves both the regular equity quote (`data-name="REG"`) and all active
+    futures contracts (`div.quote__stats__fut[data-symbol="<SYM>-<MONTH>"]`).
+    """
+    clean_symbol = symbol.strip().upper()
+    is_fut = _is_futures(clean_symbol)
+    base_symbol = clean_symbol.rsplit("-", 1)[0] if is_fut else clean_symbol
+    url = f"https://dps.psx.com.pk/company/{base_symbol}"
+
+    try:
+        response = _retry(
+            requests.get,
+            url,
+            timeout=15,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/122.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml",
+            },
+        )
+        if response.status_code != 200:
+            return None
+
+        html = response.text
+
+        def extract_stats(block: str) -> dict:
+            items = re.findall(
+                r'<div class="stats_label">\s*([^<]+?)\s*</div>\s*'
+                r'<div class="stats_value[^"]*">(.*?)</div>',
+                block,
+                re.DOTALL | re.IGNORECASE,
+            )
+            out = {}
+            for label, raw_val in items:
+                key = re.sub(r"\s+", " ", label).strip().upper()
+                val_text = re.sub(r"<[^>]+>", " ", raw_val).strip()
+                out[key] = val_text
+            return out
+
+        if is_fut:
+            pattern = (
+                r'<div class="quote__stats__(?:fut|csf)"[^>]*data-symbol="'
+                + re.escape(clean_symbol)
+                + r'"[^>]*>(.*?)(?=<div class="quote__stats__(?:fut|csf)"'
+                r'|<div class="tabs__panel"|<div class="quote__powered__by"|$)'
+            )
+            match = re.search(pattern, html, re.DOTALL | re.IGNORECASE)
+            if not match or not match.group(1).strip():
+                return None
+
+            stats = extract_stats(match.group(1))
+            price = _num(stats.get("CLOSE"))
+            if price is None:
+                return None
+
+            ldcp = _num(stats.get("LDCP"))
+            opn = _num(stats.get("OPEN"))
+            high = _num(stats.get("HIGH"))
+            low = _num(stats.get("LOW"))
+            volume = _num(stats.get("VOLUME"), as_int=True)
+            pct = _num(stats.get("CHANGE"))
+            change = round(price - ldcp, 2) if ldcp is not None else 0.0
+            change_pct = (
+                round(pct, 2)
+                if pct is not None
+                else (round(change / ldcp * 100, 2) if ldcp else 0.0)
+            )
+
+            return {
+                "symbol": clean_symbol,
+                "listed_in": "DPS_COMPANY_FUTURES",
+                "ldcp": ldcp,
+                "open": opn,
+                "high": high,
+                "low": low,
+                "price": round(price, 2),
+                "change": change,
+                "change_pct": change_pct,
+                "volume": volume,
+            }
+
+        # Regular equity quote from DPS company page
+        close_match = re.search(
+            r'<div class="quote__close">\s*Rs\.?\s*([\d,]+(?:\.\d+)?)',
+            html,
+            re.IGNORECASE,
+        )
+        if not close_match:
+            return None
+
+        price = _num(close_match.group(1))
+        if price is None:
+            return None
+
+        chg_match = re.search(
+            r'<div class="change__value">\s*([+-]?[\d,]+(?:\.\d+)?)',
+            html,
+            re.IGNORECASE,
+        )
+        pct_match = re.search(
+            r'<div class="change__percent">\s*\(\s*([+-]?[\d,]+(?:\.\d+)?)%\s*\)',
+            html,
+            re.IGNORECASE,
+        )
+        reg_match = re.search(
+            r'<div class="tabs__panel"[^>]*data-name="REG"[^>]*>(.*?)'
+            r'(?=<div class="tabs__panel"|$)',
+            html,
+            re.DOTALL | re.IGNORECASE,
+        )
+        stats = extract_stats(reg_match.group(1)) if reg_match else {}
+        ldcp = _num(stats.get("LDCP"))
+        change = (
+            _num(chg_match.group(1))
+            if chg_match
+            else (round(price - ldcp, 2) if ldcp is not None else 0.0)
+        )
+        change_pct = (
+            _num(pct_match.group(1))
+            if pct_match
+            else (
+                round(change / ldcp * 100, 2)
+                if ldcp and change is not None
+                else 0.0
+            )
+        )
+
+        return {
+            "symbol": clean_symbol,
+            "listed_in": "DPS_COMPANY_REG",
+            "ldcp": ldcp,
+            "open": _num(stats.get("OPEN")),
+            "high": _num(stats.get("HIGH")),
+            "low": _num(stats.get("LOW")),
+            "price": round(price, 2),
+            "change": round(change, 2) if change is not None else 0.0,
+            "change_pct": round(change_pct, 2) if change_pct is not None else 0.0,
+            "volume": _num(stats.get("VOLUME"), as_int=True),
+        }
+
+    except Exception:
+        return None
 
 
 def fetch_all(stocks: list) -> dict:
@@ -790,7 +942,7 @@ def fetch_all(stocks: list) -> dict:
     for stock in stocks:
         symbol = stock.upper() if isinstance(stock, str) else stock["symbol"].upper()
 
-        # Futures.
+        # Futures from PSX futures endpoint.
         if symbol in all_futures:
             stock_data.append(
                 _mk(
@@ -800,12 +952,23 @@ def fetch_all(stocks: list) -> dict:
             )
             continue
 
-        # Normal PSX equity.
+        # Normal PSX equity from market-watch or PSX market summary.
         if symbol in psx_all:
             stock_data.append(
                 _mk(
                     stock,
                     psx_all[symbol],
+                )
+            )
+            continue
+
+        # DPS company page fallback (handles futures like MLCF-DEC as well as equities).
+        dps_company = _fetch_dps_company_quote(symbol)
+        if dps_company:
+            stock_data.append(
+                _mk(
+                    stock,
+                    dps_company,
                 )
             )
             continue
