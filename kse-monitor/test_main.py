@@ -182,6 +182,34 @@ class SendNtfyTests(unittest.TestCase):
         self.assertNotIn("Authorization", calls[0])
         sleep_mock.assert_not_called()
 
+    def test_persistent_429_returns_rate_limited_with_capped_retry(self):
+        import os
+        import notifier
+
+        class FakeResp:
+            status_code = 429
+            headers = {"Retry-After": "120"}
+
+            def raise_for_status(self):
+                err = RuntimeError("HTTP 429")
+                err.response = self
+                raise err
+
+        calls = []
+
+        def fake_post(url, data=None, headers=None, timeout=None):
+            calls.append(url)
+            return FakeResp()
+
+        with patch.object(notifier.requests, "post", side_effect=fake_post), \
+             patch.object(notifier.time, "sleep") as sleep_mock, \
+             patch.dict(os.environ, {"NTFY_TOKEN": ""}, clear=False):
+            status = notifier.send_ntfy_with_status("https://ntfy.sh", "my-topic", "Title", "Body")
+
+        self.assertEqual(status, "rate_limited")
+        self.assertEqual(len(calls), 2)
+        sleep_mock.assert_called_once_with(15.0)
+
 
 class DpsCompanyQuoteTests(unittest.TestCase):
     SAMPLE_DPS_COMPANY_HTML = """

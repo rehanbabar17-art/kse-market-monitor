@@ -23,7 +23,7 @@ import yaml
 import pytz
 
 from fetcher import fetch_all, fetch_psx_status
-from notifier import send_ntfy, format_interval_update, format_eod_summary
+from notifier import send_ntfy_with_status, format_interval_update, format_eod_summary
 
 
 DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
@@ -263,9 +263,22 @@ def main():
         sys.exit(1)
 
     priority = 4 if args.mode == "summary" else 3
-    ok = send_ntfy(server, topic, title, body, priority=priority,
-                   tags=["chart_with_upwards_trend"])
-    if not ok:
+    status = send_ntfy_with_status(
+        server,
+        topic,
+        title,
+        body,
+        priority=priority,
+        tags=["chart_with_upwards_trend"],
+    )
+    if status == "rate_limited":
+        print(
+            "Warning: ntfy rate-limited this runner (HTTP 429). "
+            "Skipping without failing; the next scheduled run will retry automatically. "
+            "Tip: set the NTFY_TOKEN secret to avoid shared anonymous rate limits."
+        )
+        sys.exit(0)
+    if status != "ok":
         print("Failed to send notification.")
         sys.exit(1)
 
